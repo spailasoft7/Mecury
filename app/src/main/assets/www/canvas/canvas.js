@@ -638,20 +638,35 @@ $('mPrev').onclick=()=>{settings.previews=!settings.previews;paintMenu();persist
 
 // Export format. The 'format' label and version let imports recognise the file.
 const exportData=()=>JSON.stringify({format:'spaila-canvas',version:2,cards,edges},null,2);
-// Export: build a JSON file in memory and 'click' a hidden download link.
-$('mExport').onclick=()=>{
+// Export: in Android WebView, save via Spaila bridge; in browsers, download a Blob URL.
+$('mExport').onclick=async()=>{
   closeMenu();
-  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([exportData()],{type:'application/json'}));
-  a.download='spaila-canvas.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+  const json=exportData();
+  if(window.SpailaNative&&window.Spaila&&typeof window.Spaila.saveFile==='function'){
+    try{
+      const savedAt=await window.Spaila.saveFile('spaila-canvas.json',json);
+      toast('Saved '+(savedAt||'spaila-canvas.json'));
+    }catch(_){
+      toast('Export failed (use Copy JSON)');
+    }
+    return;
+  }
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([json],{type:'application/json'}));
+  a.download='spaila-canvas.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
   toast('Exported (if nothing downloads, use Copy JSON)');
 };
-// Copy JSON: copy to the clipboard. Old browsers fall back to a hidden textarea.
+// Copy JSON: copy to the clipboard. Old browsers fall back to a hidden textarea or Android bridge.
 $('mCopy').onclick=async()=>{
   closeMenu();
-  try{await navigator.clipboard.writeText(exportData());toast('JSON copied')}
+  const json=exportData();
+  try{await navigator.clipboard.writeText(json);toast('JSON copied')}
   catch(_){
-    const t=document.createElement('textarea');t.value=exportData();document.body.appendChild(t);t.select();
-    let ok=false;try{ok=document.execCommand('copy')}catch(__){}t.remove();toast(ok?'JSON copied':'Could not copy here');
+    const t=document.createElement('textarea');t.value=json;document.body.appendChild(t);t.select();
+    let ok=false;try{ok=document.execCommand('copy')}catch(__){}t.remove();
+    if(!ok&&window.SpailaNative&&window.Spaila&&typeof window.Spaila.copyToClipboard==='function'){
+      window.Spaila.copyToClipboard(json);ok=true;
+    }
+    toast(ok?'JSON copied':'Could not copy here');
   }
 };
 // Import: open the file picker, read the JSON file, replace the canvas, then fit it on screen.

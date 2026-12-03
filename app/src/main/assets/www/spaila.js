@@ -24,16 +24,21 @@
     });
   }
 
-  // Load local config asynchronously
+  // Load local config asynchronously relative to spaila.js
   var _config = {};
+  var _configUrl = "app-config.json";
   try {
-    fetch('app-config.json').then(function(r){return r.json();}).then(function(c){
+    if (document.currentScript && document.currentScript.src) {
+      _configUrl = new URL("app-config.json", document.currentScript.src).href;
+    }
+    fetch(_configUrl).then(function(r){return r.json();}).then(function(c){
       _config = c;
       window.Spaila.config = c;
     }).catch(function(){});
   } catch(e) {}
 
   window.Spaila = {
+    isApp: !!window.SpailaNative,
     config: _config,
     toast: function (text) {
       send("toast", [String(text)]);

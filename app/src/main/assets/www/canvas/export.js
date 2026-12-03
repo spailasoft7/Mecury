@@ -21,6 +21,10 @@
       t.select();
       try { ok = document.execCommand("copy"); } catch (e2) {}
       t.remove();
+      if (!ok && window.SpailaNative && window.Spaila && typeof window.Spaila.copyToClipboard === "function") {
+        window.Spaila.copyToClipboard(text);
+        ok = true;
+      }
     }
 
     btn.innerText = ok ? "copied!" : "failed";

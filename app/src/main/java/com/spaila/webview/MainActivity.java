@@ -62,6 +62,8 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.location.Location;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.location.LocationManager;
 import android.media.MediaRecorder;
 import android.os.Environment;
@@ -69,9 +71,12 @@ import android.provider.MediaStore;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.util.Base64;
+import android.webkit.ValueCallback;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import android.speech.tts.TextToSpeech;
 import android.view.HapticFeedbackConstants;
 import java.util.Locale;
@@ -95,6 +100,8 @@ public class MainActivity extends FragmentActivity implements TextToSpeech.OnIni
 
     private static final String ORIGIN = "https://appassets.androidplatform.net";
     private static final int REQ_NOTIFICATIONS = 1001;
+    private static final int REQ_FILE_CHOOSER = 3005;
+    private static final int REQ_CREATE_FILE = 3006;
 
     private WebView webView;
     private final List<Runnable> pendingActions = new ArrayList<>();
@@ -104,6 +111,10 @@ public class MainActivity extends FragmentActivity implements TextToSpeech.OnIni
     private int pendingCameraCallId = -1;
     private int pendingPhotoPickerCallId = -1;
     private int pendingLocationCallId = -1;
+    private ValueCallback<Uri[]> filePathCallback;
+    private int pendingSaveFileCallId = -1;
+    private String pendingSaveFilename = null;
+    private String pendingSaveContent = null;
     private MediaRecorder audioRecorder;
     private File audioRecordFile;
     private SensorManager sensorManager;
@@ -164,7 +175,7 @@ public class MainActivity extends FragmentActivity implements TextToSpeech.OnIni
             }
         });
 
-        // Handles window.open(...) and links with target="_blank"
+        // Handles window.open(...), target="_blank" links, and <input type="file"> pickers
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog,
@@ -181,6 +192,37 @@ public class MainActivity extends FragmentActivity implements TextToSpeech.OnIni
                 transport.setWebView(temp);
                 resultMsg.sendToTarget();
                 return true;
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                                             FileChooserParams fileChooserParams) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                    filePathCallback = null;
+                }
+                filePathCallback = callback;
+
+                Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                // Use */* so Android file managers do not gray out .json files
+                intent.setType("*/*");
+                if (fileChooserParams != null
+                        && fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                }
+
+                try {
+                    startActivityForResult(Intent.createChooser(intent, "Choose file"), REQ_FILE_CHOOSER);
+                    return true;
+                } catch (Exception e) {
+                    if (filePathCallback != null) {
+                        filePathCallback.onReceiveValue(null);
+                        filePathCallback = null;
+                    }
+                    Toast.makeText(MainActivity.this, "No file picker available", Toast.LENGTH_SHORT).show();
+                    return false;
+                }
             }
         });
 
@@ -834,18 +876,95 @@ public class MainActivity extends FragmentActivity implements TextToSpeech.OnIni
         }
     }
 
-    private void saveFileToDownloads(int callId, String filename, String content) {
+    private String sanitizeFilename(String filename) {
+        String name = (filename == null) ? "" : new File(filename).getName().trim();
+        name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+        if (name.isEmpty() || ".".equals(name) || "..".equals(name)) {
+            return "export.json";
+        }
+        return name;
+    }
+
+    private String mimeTypeForFilename(String filename) {
+        String lower = filename.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".txt")) return "text/plain";
+        return "application/octet-stream";
+    }
+
+    private void notifyFileSaved(String filename) {
         try {
-            File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            File dest = new File(downloads, filename);
-            try (FileOutputStream fos = new FileOutputStream(dest)) {
-                fos.write(content.getBytes("UTF-8"));
+            if (Build.VERSION.SDK_INT < 33
+                    || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED) {
+                NotificationHelper.show(this, "File Saved", filename + " saved");
             }
-            NotificationHelper.show(this, "File Saved", filename + " saved to Downloads");
-            reply(callId, JSONObject.quote(dest.getAbsolutePath()));
+        } catch (Exception ignored) {}
+    }
+
+    private void launchCreateFilePicker(int callId, String safeName, String mimeType, String content) {
+        if (pendingSaveFileCallId != -1) {
+            replyError(pendingSaveFileCallId, "Save cancelled");
+        }
+        pendingSaveFileCallId = callId;
+        pendingSaveFilename = safeName;
+        pendingSaveContent = content;
+        try {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType(mimeType);
+            intent.putExtra(Intent.EXTRA_TITLE, safeName);
+            startActivityForResult(intent, REQ_CREATE_FILE);
         } catch (Exception e) {
+            pendingSaveFileCallId = -1;
+            pendingSaveFilename = null;
+            pendingSaveContent = null;
             replyError(callId, "Save error: " + e.getMessage());
         }
+    }
+
+    private void saveFileToDownloads(int callId, String filename, String content) {
+        String safeName = sanitizeFilename(filename);
+        String mimeType = mimeTypeForFilename(safeName);
+        String body = (content != null) ? content : "";
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+            values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+            Uri uri = null;
+            try {
+                uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) {
+                    throw new IOException("Could not create file in Downloads");
+                }
+                try (OutputStream os = resolver.openOutputStream(uri)) {
+                    if (os == null) {
+                        throw new IOException("Could not open output stream");
+                    }
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
+                }
+                values.clear();
+                values.put(MediaStore.Downloads.IS_PENDING, 0);
+                resolver.update(uri, values, null, null);
+                notifyFileSaved(safeName);
+                reply(callId, JSONObject.quote("Downloads/" + safeName));
+                return;
+            } catch (Exception e) {
+                if (uri != null) {
+                    try { resolver.delete(uri, null, null); } catch (Exception ignored) {}
+                }
+                // Fallback to system Save-As document picker if MediaStore insert fails
+                launchCreateFilePicker(callId, safeName, mimeType, body);
+                return;
+            }
+        }
+
+        launchCreateFilePicker(callId, safeName, mimeType, body);
     }
 
     private void getSensorData(int callId) {
@@ -945,6 +1064,44 @@ public class MainActivity extends FragmentActivity implements TextToSpeech.OnIni
                 replyError(pendingPhotoPickerCallId, "Photo pick cancelled");
             }
             pendingPhotoPickerCallId = -1;
+        }
+        if (requestCode == REQ_FILE_CHOOSER && filePathCallback != null) {
+            Uri[] results = null;
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                    int count = data.getClipData().getItemCount();
+                    results = new Uri[count];
+                    for (int i = 0; i < count; i++) {
+                        results[i] = data.getClipData().getItemAt(i).getUri();
+                    }
+                } else if (data.getData() != null) {
+                    results = new Uri[]{data.getData()};
+                }
+            }
+            filePathCallback.onReceiveValue(results);
+            filePathCallback = null;
+        }
+        if (requestCode == REQ_CREATE_FILE && pendingSaveFileCallId != -1) {
+            int callId = pendingSaveFileCallId;
+            String safeName = pendingSaveFilename != null ? pendingSaveFilename : "export.json";
+            String body = pendingSaveContent != null ? pendingSaveContent : "";
+            pendingSaveFileCallId = -1;
+            pendingSaveFilename = null;
+            pendingSaveContent = null;
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                try (OutputStream os = getContentResolver().openOutputStream(data.getData())) {
+                    if (os == null) {
+                        throw new IOException("Could not open selected location");
+                    }
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
+                    notifyFileSaved(safeName);
+                    reply(callId, JSONObject.quote(safeName));
+                } catch (Exception e) {
+                    replyError(callId, "Save error: " + e.getMessage());
+                }
+            } else {
+                replyError(callId, "Save cancelled");
+            }
         }
         if (requestCode == 2002 && pendingSpeechCallId != -1) {
             if (resultCode == RESULT_OK && data != null) {

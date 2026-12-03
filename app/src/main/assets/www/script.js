@@ -1491,8 +1491,22 @@ const dayStamp = () =>
     new Date().toISOString().slice(0, 10);
 
 
+// Read a File as UTF-8 text with FileReader fallback for older WebViews
+function readFileText(f) {
+    if (f && typeof f.text === "function") {
+        return f.text();
+    }
+    return new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = () => reject(r.error || new Error("Could not read file"));
+        r.readAsText(f);
+    });
+}
+
+
 // Export notes into a JSON file
-function exportNotes(list, name) {
+async function exportNotes(list, name) {
     if (!list.length) {
         toast("Nothing to export");
         return;
@@ -1513,13 +1527,32 @@ function exportNotes(list, name) {
         }))
     };
 
+    const json = JSON.stringify(data, null, 2);
 
-    // Create a downloadable JSON file
+    // Inside Android WebView, save via native Spaila bridge (Blob downloads do not work in WebView)
+    if (window.SpailaNative && window.Spaila && typeof window.Spaila.saveFile === "function") {
+        try {
+            const savedAt = await window.Spaila.saveFile(name, json);
+            exitSel();
+            render();
+            toast(
+                "Exported " +
+                list.length +
+                (list.length > 1 ? " notes" : " note") +
+                (savedAt ? " (" + savedAt + ")" : "")
+            );
+        } catch (err) {
+            toast("Export failed: " + (err && err.message ? err.message : "could not save file"));
+        }
+        return;
+    }
+
+    // Create a downloadable JSON file in regular browsers
     const a = el("a");
 
     a.href = URL.createObjectURL(
         new Blob(
-            [JSON.stringify(data, null, 2)],
+            [json],
             { type: "application/json" }
         )
     );
@@ -1556,7 +1589,7 @@ async function importFile(f) {
 
     // Read and parse the selected file
     try {
-        data = JSON.parse(await f.text());
+        data = JSON.parse(await readFileText(f));
 
     } catch {
         toast("That file is not valid JSON");
